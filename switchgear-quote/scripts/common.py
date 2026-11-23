@@ -116,7 +116,7 @@ _MM_RE = re.compile(r"(mm|毫米)", re.I)
 
 
 def parse_cabinet_size(lines):
-    """从文本行里找柜体尺寸，返回 (宽, 高, 深) 或 None。
+    """从文本行里找柜体尺寸，返回 (宽, 高, 深, 依据) 或 None。
 
     国内习惯 宽×高×深；带 W/H/D 标签的直接按标签取。
     """
@@ -154,7 +154,8 @@ COPPER_TABLE = [
     (3200, "TMY-2×(125×10)", 2500),  # 双拼，载流量×1.5
 ]
 
-COPPER_DENSITY = 8.9  # g/cm³
+# 统一与 references/铜排计算规则_统一口径.md 及 scripts/copper_segments.py 保持一致（ρ=8.96 g/cm³）
+COPPER_DENSITY = 8.96  # g/cm³
 
 
 def copper_spec_by_current(current):
@@ -165,8 +166,55 @@ def copper_spec_by_current(current):
 
 
 def copper_weight_kg(length_m, area_mm2, strands=1):
-    """长度(m) × 截面积(mm²) → kg。kg = 8.9 * L * A / 1000 * 股数"""
+    """长度(m) × 截面积(mm²) → kg。kg = 8.96 * L * A / 1000 * 股数"""
     return round(COPPER_DENSITY * length_m * area_mm2 * strands / 1000, 2)
+
+
+# ---------- 坐标聚行公共工具 ----------
+
+def group_text_rows(items, tol=None, y_desc=True):
+    """按 y 坐标容差将同水平线文字聚合成行，支持跨格式（DXF/PDF/OCR）复用。
+
+    y_desc=True 用于 CAD 坐标系（y 向上增大）；y_desc=False 用于 PDF/图像坐标系（y 向下增大）。
+    """
+    if not items:
+        return []
+    if tol is None:
+        hs = sorted(float(x.get("h") or x.get("size") or 0) for x in items if (x.get("h") or x.get("size") or 0) > 0)
+        med_h = hs[len(hs) // 2] if hs else 10.0
+        tol = max(3.0, med_h * 0.6)
+
+    ordered = sorted(items, key=lambda d: (-d["y"] if y_desc else d["y"], d["x"]))
+    groups, cur, cur_y = [], [], None
+    for it in ordered:
+        if cur_y is None or abs(it["y"] - cur_y) <= tol:
+            cur.append(it)
+            if cur_y is None:
+                cur_y = it["y"]
+        else:
+            groups.append(cur)
+            cur = [it]
+            cur_y = it["y"]
+    if cur:
+        groups.append(cur)
+
+    out = []
+    for g in groups:
+        g = sorted(g, key=lambda d: d["x"])
+        row = {
+            "y": g[0]["y"],
+            "x": g[0]["x"],
+            "text": " ".join(x["text"] for x in g if x.get("text")),
+            "parts": [x["text"] for x in g if x.get("text")],
+        }
+        if "page" in g[0]:
+            row["page"] = g[0]["page"]
+        if "layout" in g[0]:
+            row["layout"] = g[0]["layout"]
+        if any("conf" in x for x in g):
+            row["conf"] = round(min(float(x.get("conf", 1.0)) for x in g), 3)
+        out.append(row)
+    return out
 
 
 # ---------- 输出 ----------

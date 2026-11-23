@@ -11,13 +11,13 @@ SKIP_HINT = ("~$", ".tmp", ".bak")
 def classify_file(path):
     ext = os.path.splitext(path)[1].lower()
     if ext == ".dxf":
-        return "dxf", "DXF 直接解析（最可靠）"
+        return "dxf", "DXF 直接解析（含嵌套块与属性展开）"
     if ext == ".dwg":
-        return "dwg_need_convert", "DWG 需先转 DXF"
+        return "dwg", "DWG 自动转 DXF 后解析（LibreDWG / ODA）"
     if ext == ".pdf":
-        return "pdf", "PDF 按文字层判定（矢量/扫描）"
+        return "pdf", "PDF 自动判定（矢量抽字+抽表 / 扫描页自动转图 OCR）"
     if ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
-        return "image", "图片走 OCR"
+        return "image", "图片自动旋正与大图切块 OCR"
     return "unknown", "不支持"
 
 
@@ -58,20 +58,13 @@ def main():
     manifest = {"input": os.path.abspath(a.input), "files": entries}
 
     if not entries:
-        print("未找到图纸文件（支持 dwg/dxf/pdf/png/jpg/tif）")
+        print("未找到图纸文件（支持 dwg/dxf/pdf/png/jpg/tif/bmp）")
         return
 
     print(f"{'文件':<40} {'大小KB':>8}  链路")
     print("-" * 80)
     for e in entries:
         print(f"{e['name'][:38]:<40} {e['size_kb']:>8}  {e['note']}")
-
-    dwg = [e for e in entries if e["kind"] == "dwg_need_convert"]
-    if dwg:
-        print("\n[!] 有 DWG 文件，必须先转 DXF。二选一：")
-        print("    A. 用 CAD 打开 → 另存为 DXF（AutoCAD R2018 / 2007 均可）")
-        print("    B. 装 ODA File Converter 后批量转：")
-        print("       ODAFileConverter <输入目录> <输出目录> ACAD2018 DXF 0 1 *.dwg")
 
     out = os.path.join(a.out, "manifest.json")
     write_json(out, manifest)

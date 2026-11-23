@@ -1,12 +1,14 @@
-"""DXF 图纸提取：图块引用 + 属性 + 文字 + 表格线。
+"""DXF 图纸提取：图块引用 + 嵌套块展开 + ATTRIB 属性 + 文字 + 标注坐标修复。
 
-DWG 无法直接读，必须先转 DXF（CAD 另存 / ODA File Converter）。
+修复重点：
+1. 递归展开嵌套 INSERT（整柜块/回路组合块内的子图块与块内文字不再漏检）；
+2. 将图块 ATTRIB 属性同步写入 texts（带真实世界坐标），供下游型号与柜号匹配；
+3. 按 Layout（Model / 图纸空间）独立聚行，并依据中位字高自适应容差，解决 1:1 与 1:100 图纸聚行失效问题；
+4. 修复 DIMENSION 坐标写死 (0, 0) 的缺陷。
 """
 import os
 
-import ezdxf
-
-from common import write_json
+from common import group_text_rows, write_json
 
 
 def _iter_layouts(doc):
@@ -21,104 +23,152 @@ def _iter_layouts(doc):
             continue
 
 
+def _safe_xy(pt):
+    try:
+        return round(float(pt[0]), 2), round(float(pt[1]), 2)
+    except Exception:
+        return 0.0, 0.0
+
+
+def _collect_entity(e, layout_name, inserts, texts, tables, block_count, depth=0, max_depth=3, parent_layer=None):
+    t = e.dxftype()
+    layer = getattr(e.dxf, "layer", None) or parent_layer or "0"
+    if layer == "0" and parent_layer:
+        layer = parent_layer
+
+    if t == "INSERT":
+        name = getattr(e.dxf, "name", "") or ""
+        block_count[name] = block_count.get(name, 0) + 1
+        attribs = {}
+        x, y = _safe_xy(getattr(e.dxf, "insert", (0, 0)))
+        try:
+            for att in e.attribs:
+                tag = (att.dxf.tag or "").strip()
+                val = (att.dxf.text or "").strip()
+                if tag or val:
+                    attribs[tag] = val
+                if val:
+                    ax, ay = _safe_xy(getattr(att.dxf, "insert", (x, y)))
+                    texts.append({
+                        "layout": layout_name,
+                        "text": val,
+                        "layer": getattr(att.dxf, "layer", layer) or layer,
+                        "x": ax,
+                        "y": ay,
+                        "h": round(float(getattr(att.dxf, "height", 0) or 0), 2),
+                        "from_attrib": tag or name,
+                    })
+        except Exception:
+            pass
+
+        inserts.append({
+            "layout": layout_name,
+            "block": name,
+            "layer": layer,
+            "attribs": attribs,
+            "x": x,
+            "y": y,
+            "depth": depth,
+        })
+
+        # 递归展开嵌套图块内的子实体（TEXT / MTEXT / 子 INSERT）
+        if depth < max_depth and hasattr(e, "virtual_entities"):
+            try:
+                for sub in e.virtual_entities():
+                    st = sub.dxftype()
+                    if st in ("TEXT", "MTEXT", "INSERT"):
+                        _collect_entity(
+                            sub, layout_name, inserts, texts, tables,
+                            block_count, depth=depth + 1, max_depth=max_depth,
+                            parent_layer=layer,
+                        )
+            except Exception:
+                pass
+
+    elif t == "TEXT":
+        v = (getattr(e.dxf, "text", "") or "").strip()
+        if v:
+            x, y = _safe_xy(getattr(e.dxf, "insert", (0, 0)))
+            texts.append({
+                "layout": layout_name,
+                "text": v,
+                "layer": layer,
+                "x": x,
+                "y": y,
+                "h": round(float(getattr(e.dxf, "height", 0) or 0), 2),
+            })
+
+    elif t == "MTEXT":
+        v = e.plain_text().strip() if hasattr(e, "plain_text") else ""
+        if v:
+            x, y = _safe_xy(getattr(e.dxf, "insert", (0, 0)))
+            texts.append({
+                "layout": layout_name,
+                "text": v,
+                "layer": layer,
+                "x": x,
+                "y": y,
+                "h": round(float(getattr(e.dxf, "char_height", 0) or 0), 2),
+            })
+
+    elif t in ("LINE", "LWPOLYLINE", "POLYLINE"):
+        tables.append({"layout": layout_name, "type": t})
+
+    elif t == "DIMENSION":
+        try:
+            v = e.get_measurement()
+            if isinstance(v, (int, float)):
+                pt = getattr(e.dxf, "text_midpoint", None) or getattr(e.dxf, "defpoint", (0, 0))
+                x, y = _safe_xy(pt)
+                texts.append({
+                    "layout": layout_name,
+                    "text": f"{v:.1f}",
+                    "layer": layer,
+                    "x": x,
+                    "y": y,
+                    "h": 0.0,
+                    "from_dim": True,
+                })
+        except Exception:
+            pass
+
+
 def extract_dxf(path):
+    import ezdxf
     doc = ezdxf.readfile(path)
     inserts, texts, tables = [], [], []
     block_count = {}
 
     for layout_name, layout in _iter_layouts(doc):
         for e in layout:
-            t = e.dxftype()
-            if t == "INSERT":
-                name = e.dxf.name
-                block_count[name] = block_count.get(name, 0) + 1
-                attribs = {}
-                try:
-                    for att in e.attribs:
-                        attribs[att.dxf.tag] = (att.dxf.text or "").strip()
-                except Exception:
-                    pass
-                try:
-                    ins = e.dxf.insert
-                    x, y = float(ins[0]), float(ins[1])
-                except Exception:
-                    x = y = 0.0
-                inserts.append({
-                    "layout": layout_name,
-                    "block": name,
-                    "layer": e.dxf.layer,
-                    "attribs": attribs,
-                    "x": round(x, 2),
-                    "y": round(y, 2),
-                })
-            elif t == "TEXT":
-                v = (e.dxf.text or "").strip()
-                if v:
-                    p = e.dxf.insert
-                    texts.append({"layout": layout_name, "text": v,
-                                  "layer": e.dxf.layer,
-                                  "x": round(float(p[0]), 2),
-                                  "y": round(float(p[1]), 2),
-                                  "h": round(float(e.dxf.height or 0), 2)})
-            elif t == "MTEXT":
-                v = e.plain_text().strip() if hasattr(e, "plain_text") else ""
-                if v:
-                    p = e.dxf.insert
-                    texts.append({"layout": layout_name, "text": v,
-                                  "layer": e.dxf.layer,
-                                  "x": round(float(p[0]), 2),
-                                  "y": round(float(p[1]), 2),
-                                  "h": round(float(e.dxf.char_height or 0), 2)})
-            elif t in ("LINE", "LWPOLYLINE", "POLYLINE"):
-                # 仅统计，用于判断是否有表格框线（不还原结构，避免过度推断）
-                tables.append({"layout": layout_name, "type": t})
-            elif t == "DIMENSION":
-                try:
-                    v = e.get_measurement()
-                    if isinstance(v, (int, float)):
-                        texts.append({"layout": layout_name,
-                                      "text": f"{v:.1f}",
-                                      "layer": e.dxf.layer,
-                                      "x": 0, "y": 0, "h": 0})
-                except Exception:
-                    pass
+            _collect_entity(e, layout_name, inserts, texts, tables, block_count, depth=0)
 
-    # 按 y 倒序、x 正序聚合成"行"（同一 y 附近视为同一行）
-    rows = _group_rows(texts)
+    # 按 Layout 独立聚行，并基于中位字高自适应容差
+    rows = []
+    layouts_seen = []
+    for t in texts:
+        if t["layout"] not in layouts_seen:
+            layouts_seen.append(t["layout"])
+    for lname in layouts_seen:
+        ltexts = [t for t in texts if t["layout"] == lname and not t.get("from_dim")]
+        rows.extend(group_text_rows(ltexts, tol=None, y_desc=True))
+
     return {
         "file": os.path.abspath(path),
         "source_type": "dxf",
         "inserts": inserts,
         "texts": texts,
         "rows": rows,
+        "tables": [],
         "block_count": block_count,
         "line_count": len(tables),
         "dxf_version": doc.dxfversion,
     }
 
 
-def _group_rows(texts, tol=3.0):
-    """把文字按坐标聚成行，输出 [{y, text}]。"""
-    if not texts:
-        return []
-    items = sorted(texts, key=lambda d: (-d["y"], d["x"]))
-    rows, cur, cur_y = [], [], None
-    for it in items:
-        if cur_y is None or abs(it["y"] - cur_y) <= tol:
-            cur.append(it)
-            cur_y = it["y"] if cur_y is None else cur_y
-        else:
-            rows.append(cur)
-            cur = [it]
-            cur_y = it["y"]
-    if cur:
-        rows.append(cur)
-    out = []
-    for r in rows:
-        r = sorted(r, key=lambda d: d["x"])
-        out.append({"y": r[0]["y"], "text": " ".join(x["text"] for x in r),
-                    "parts": [x["text"] for x in r]})
-    return out
+def _group_rows(texts, tol=None):
+    """兼容旧调用签名：把文字按坐标聚成行。"""
+    return group_text_rows(texts, tol=tol, y_desc=True)
 
 
 if __name__ == "__main__":
